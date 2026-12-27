@@ -2296,7 +2296,7 @@ fn test_reprise_parallele_tronque_queue_incomplete() {
 // ================================================================
 
 // ================================================================
-// RÉGRESSIONS D'OPTIMISATION (docs/optim/fastdedup.md)
+// RÉGRESSIONS D'OPTIMISATION (docs/archive/2026-12/optim/fastdedup.md)
 // ================================================================
 
 /// FD-9 : une bibliothèque CRLF doit ressortir **identique** en `-j 1` et `-j 4`.

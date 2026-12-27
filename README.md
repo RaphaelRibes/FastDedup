@@ -1,4 +1,4 @@
-![Version](https://img.shields.io/badge/Version-1.3.0-blue)
+![Version](https://img.shields.io/badge/Version-1.4.0-blue)
 [![Crates.io](https://img.shields.io/crates/v/fastdedup?color=orange&label=cargo)](https://crates.io/crates/fastdedup)
 [![Conda Receipt](https://img.shields.io/badge/install%20with-bioconda-brightgreen)](https://anaconda.org/bioconda/fdedup)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.19630793.svg)](https://doi.org/10.5281/zenodo.19630793)
@@ -42,10 +42,10 @@ cargo install fastdedup
 ```
 
 > **Version note (2026-10-26):** the published channels — crates.io
-> (`fastdedup` 1.2.2) and bioconda (`fdedup` 1.2.2) — are one release behind
-> this checkout, which is 1.3.0. `cargo install fastdedup` and
-> `pixi add bioconda::fdedup` therefore give you **1.2.2**; the 1.3.0 sources
-> here build with `cargo build --release`. The next release publishes 1.3.0.
+> (`fastdedup` 1.2.2) and bioconda (`fdedup` 1.2.2) — are behind
+> this branch, which is 1.4.0. `cargo install fastdedup` and
+> `pixi add bioconda::fdedup` therefore give you **1.2.2**; the 1.4.0 sources
+> here build with `cargo build --release`. The next release publishes 1.4.0.
 
 ## CLI Usage
 
