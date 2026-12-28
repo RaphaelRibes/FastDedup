@@ -10,7 +10,7 @@ It utilizes [needletail](https://github.com/onecodex/needletail) for high-perfor
 
 ![benchmark](imgs/PE.svg)
 
-Paper in preparation, you can check it [here](https://gitlab.etu.umontpellier.fr/rapha-l-ribes-m2-internship/fastdedup-paper.git).
+Read the paper on [bioRxiv](https://www.biorxiv.org/content/10.64898/2026.04.29.721745v1).
 
 ## Features
 
