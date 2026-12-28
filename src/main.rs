@@ -1,12 +1,12 @@
 mod cli;
+mod gzip;
 mod hasher;
-mod parallel;
 mod processor;
 mod stream;
 mod utils;
 mod writer;
+use crate::gzip::Pool;
 use crate::hasher::HashType;
-use crate::parallel::{execute_deduplication_parallel, execute_paired_deduplication_parallel};
 use crate::processor::{
     DedupConfig, execute_deduplication, execute_deduplication_with_abundance,
     execute_paired_deduplication, execute_paired_deduplication_with_abundance,
@@ -123,58 +123,6 @@ fn dispatch_paired_abundance(
     }
 }
 
-/// Dispatches single-end parallel deduplication based on the selected hash type.
-fn dispatch_threaded(
-    input_path: &str,
-    output_path: &str,
-    hash_type: &HashType,
-    cfg: &DedupConfig,
-) -> Result<(usize, usize, usize)> {
-    match hash_type {
-        HashType::XXH3_64 => {
-            if cfg.verbose {
-                println!("Single-End Mode (Multi-threaded): 64-bit Hash");
-            }
-            execute_deduplication_parallel::<u64>(input_path, output_path, cfg)
-        }
-        HashType::XXH3_128 => {
-            if cfg.verbose {
-                println!("Single-End Mode (Multi-threaded): 128-bit Hash");
-            }
-            execute_deduplication_parallel::<u128>(input_path, output_path, cfg)
-        }
-    }
-}
-
-/// Dispatches paired-end parallel deduplication based on the selected hash type.
-fn dispatch_paired_threaded(
-    input_r1: &str,
-    input_r2: &str,
-    output_r1: &str,
-    output_r2: &str,
-    hash_type: &HashType,
-    cfg: &DedupConfig,
-) -> Result<(usize, usize, usize)> {
-    match hash_type {
-        HashType::XXH3_64 => {
-            if cfg.verbose {
-                println!("Paired-End Mode (Multi-threaded): 64-bit Combined Hash");
-            }
-            execute_paired_deduplication_parallel::<u64>(
-                input_r1, input_r2, output_r1, output_r2, cfg,
-            )
-        }
-        HashType::XXH3_128 => {
-            if cfg.verbose {
-                println!("Paired-End Mode (Multi-threaded): 128-bit Combined Hash");
-            }
-            execute_paired_deduplication_parallel::<u128>(
-                input_r1, input_r2, output_r1, output_r2, cfg,
-            )
-        }
-    }
-}
-
 /// Refuses two CLI roles that resolve to the same file.
 ///
 /// `-` is not a path, so a stream side is always accepted here (the stream
@@ -206,6 +154,16 @@ fn requested_thread_count(flag: Option<usize>) -> usize {
     .unwrap_or(1)
 }
 
+/// `-j 0` means all cores.
+fn resolve_thread_count(requested: usize) -> usize {
+    if requested == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    } else {
+        requested
+    }
+}
 
 /// Refuse a FASTA -> FASTQ conversion BEFORE any output is opened.
 ///
@@ -458,7 +416,7 @@ fn main() -> Result<()> {
     let resolved_threads = if args.abundance {
         1
     } else {
-        crate::parallel::resolve_thread_count(requested_threads)
+        resolve_thread_count(requested_threads)
     };
 
     // `--out-compression` is the stream counterpart of the `.gz` extension: a
@@ -484,10 +442,7 @@ fn main() -> Result<()> {
         estimated_capacity: total_capacity,
         read_length: args.read_length,
         abundance_sep: args.abundance_sep.clone(),
-        // `-j 0` means "auto": resolve it once here so the engine, the summary
-        // and the report all announce the pool that actually runs (they used to
-        // report the request, so `-j 0` printed "0 threads").
-        threads: resolved_threads,
+        pool: Pool::new(resolved_threads),
         temp_dir: args.temp_dir.clone(),
         out_format: match args.out_format {
             OutFormat::Fastq => OutputFormat::Fastq,
@@ -536,15 +491,6 @@ fn main() -> Result<()> {
                 &selected_hash_type,
                 &cfg,
             )?
-        } else if cfg.threads == 0 || cfg.threads > 1 {
-            dispatch_paired_threaded(
-                &args.input,
-                input_r2,
-                &output,
-                output_r2,
-                &selected_hash_type,
-                &cfg,
-            )?
         } else {
             dispatch_paired(
                 &args.input,
@@ -562,8 +508,6 @@ fn main() -> Result<()> {
 
         if args.abundance {
             dispatch_abundance(&args.input, &output, &selected_hash_type, &cfg)?
-        } else if cfg.threads == 0 || cfg.threads > 1 {
-            dispatch_threaded(&args.input, &output, &selected_hash_type, &cfg)?
         } else {
             dispatch(&args.input, &output, &selected_hash_type, &cfg)?
         }

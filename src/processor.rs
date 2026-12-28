@@ -1,16 +1,19 @@
+use crate::gzip::Pool;
 use crate::hasher::{AbundanceTracker, HashVerifier, SequenceHasher};
 use crate::utils::{
     base_read_id, compute_write_buffer_size, read_count_mismatch, validate_format_compatibility,
 };
 use crate::writer::{
-    OutputFormat, preload_existing_hashes, preload_existing_paired_hashes,
-    write_fasta_record, write_fasta_record_with_abundance, write_fastq_record_with_abundance,
+    Output, OutputFormat, preload_existing_hashes, preload_existing_paired_hashes,
+    write_fasta_record, write_fasta_record_with_abundance, write_fastq_record,
+    write_fastq_record_with_abundance,
 };
 use anyhow::{Context, Result, bail};
 use needletail::parse_fastx_file;
 use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, IntoInnerError, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Shared configuration for a deduplication run.
 pub(crate) struct DedupConfig {
@@ -28,8 +31,8 @@ pub(crate) struct DedupConfig {
     pub read_length: usize,
     /// Separator for abundance annotation in output headers (e.g., ";size=").
     pub abundance_sep: String,
-    /// Number of parallel workers for multi-threaded mode (1 = single-threaded).
-    pub threads: usize,
+    /// The threads of `-j`. Only the compression of the output uses more than one.
+    pub pool: Rc<Pool>,
     /// When `Some`, abundance mode uses a temp file in this directory to avoid
     /// re-decompressing the input gzip in the second pass.
     pub temp_dir: Option<String>,
@@ -80,15 +83,23 @@ impl Drop for TempFile {
 /// Open the output for a run: stdout when the path is `-` (D-4), the file
 /// otherwise. The stream branch carries the explicit format/compression
 /// decision from `--out-format` / `--out-compression`.
-fn open_output(path: &str, cfg: &DedupConfig) -> Result<(Box<dyn Write>, OutputFormat)> {
+fn open_output(path: &str, cfg: &DedupConfig) -> Result<(Box<dyn Output>, OutputFormat)> {
     if crate::stream::is_stream(path) {
-        Ok((
-            crate::writer::prepare_stream_writer(cfg.out_compression, cfg.compression_level),
-            cfg.out_format,
-        ))
+        let writer = crate::writer::prepare_stream_writer(
+            cfg.out_compression,
+            cfg.compression_level,
+            &cfg.pool,
+        )?;
+        Ok((writer, cfg.out_format))
     } else {
-        crate::writer::prepare_writer(Path::new(path), cfg.force, cfg.compression_level)
+        crate::writer::prepare_writer(Path::new(path), cfg.force, cfg.compression_level, &cfg.pool)
     }
+}
+
+/// Writes what is left and closes the output.
+fn close(writer: BufWriter<Box<dyn Output>>) -> io::Result<()> {
+    let output = writer.into_inner().map_err(IntoInnerError::into_error)?;
+    output.finish()
 }
 
 /// Refuse an existing abundance output when `--force` is absent.
@@ -222,8 +233,7 @@ pub(crate) fn execute_deduplication<T: SequenceHasher + 'static>(
                     write_fasta_record(&mut buffered_writer, seq_record.id(), &seq)?;
                 }
                 OutputFormat::Fastq => {
-                    seq_record
-                        .write(&mut buffered_writer, None)
+                    write_fastq_record(&mut buffered_writer, &seq_record)
                         .context("Error writing FASTQ")?;
                 }
             }
@@ -233,9 +243,7 @@ pub(crate) fn execute_deduplication<T: SequenceHasher + 'static>(
         processed_sequences += 1;
     }
 
-    buffered_writer
-        .flush()
-        .context("Failed to flush output buffer")?;
+    close(buffered_writer).context("Failed to flush output buffer")?;
 
     Ok((processed_sequences, duplicates, preloaded))
 }
@@ -469,11 +477,9 @@ pub(crate) fn execute_paired_deduplication<T: SequenceHasher + 'static>(
                     write_fasta_record(&mut buf_writer_r2, seq_r2.id(), &r2_seq)?;
                 }
                 OutputFormat::Fastq => {
-                    seq_r1
-                        .write(&mut buf_writer_r1, None)
+                    write_fastq_record(&mut buf_writer_r1, &seq_r1)
                         .context("Error writing R1 FASTQ")?;
-                    seq_r2
-                        .write(&mut buf_writer_r2, None)
+                    write_fastq_record(&mut buf_writer_r2, &seq_r2)
                         .context("Error writing R2 FASTQ")?;
                 }
             }
@@ -484,12 +490,8 @@ pub(crate) fn execute_paired_deduplication<T: SequenceHasher + 'static>(
         processed_sequences += 1;
     }
 
-    buf_writer_r1
-        .flush()
-        .context("Failed to flush R1 output buffer")?;
-    buf_writer_r2
-        .flush()
-        .context("Failed to flush R2 output buffer")?;
+    close(buf_writer_r1).context("Failed to flush R1 output buffer")?;
+    close(buf_writer_r2).context("Failed to flush R2 output buffer")?;
 
     Ok((processed_sequences, duplicates, preloaded))
 }
@@ -630,9 +632,7 @@ pub(crate) fn execute_deduplication_with_abundance<T: SequenceHasher + 'static>(
             }
         }
 
-        buffered_writer
-            .flush()
-            .context("Failed to flush output buffer")?;
+        close(buffered_writer).context("Failed to flush output buffer")?;
 
         let duplicates = total_reads - tracker.len();
         Ok((total_reads, duplicates, 0))
@@ -710,9 +710,7 @@ pub(crate) fn execute_deduplication_with_abundance<T: SequenceHasher + 'static>(
             }
         }
 
-        buffered_writer
-            .flush()
-            .context("Failed to flush output buffer")?;
+        close(buffered_writer).context("Failed to flush output buffer")?;
 
         let duplicates = total_reads - tracker.len();
         Ok((total_reads, duplicates, 0))
@@ -923,12 +921,8 @@ pub(crate) fn execute_paired_deduplication_with_abundance<T: SequenceHasher + 's
             }
         }
 
-        buf_writer_r1
-            .flush()
-            .context("Failed to flush R1 output buffer")?;
-        buf_writer_r2
-            .flush()
-            .context("Failed to flush R2 output buffer")?;
+        close(buf_writer_r1).context("Failed to flush R1 output buffer")?;
+        close(buf_writer_r2).context("Failed to flush R2 output buffer")?;
 
         let duplicates = total_reads - tracker.len();
         Ok((total_reads, duplicates, 0))
@@ -1092,12 +1086,8 @@ pub(crate) fn execute_paired_deduplication_with_abundance<T: SequenceHasher + 's
             }
         }
 
-        buf_writer_r1
-            .flush()
-            .context("Failed to flush R1 output buffer")?;
-        buf_writer_r2
-            .flush()
-            .context("Failed to flush R2 output buffer")?;
+        close(buf_writer_r1).context("Failed to flush R1 output buffer")?;
+        close(buf_writer_r2).context("Failed to flush R2 output buffer")?;
 
         Ok((total_reads, total_reads - tracker.len(), 0))
     }

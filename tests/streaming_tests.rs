@@ -370,19 +370,11 @@ fn the_documented_stream_refusals_report_their_own_reason() {
 }
 
 // ================================================================
-// Task 2.5: output ORDER is not part of the contract, the SET is
+// Task 2.5: the kept reads are the same at every thread count
 // ================================================================
 
-/// The kept SET must be identical across thread counts; the emit ORDER need not
-/// be. This asserts the half that IS contractual, and deliberately does not
-/// assert the half that is not — a byte-for-byte comparison here would be
-/// asserting something the tool never promised, and would fail spuriously the
-/// first time worker interleaving changed.
-///
-/// Measured on a 200k-pair corpus at -j 1/2/4/8: one distinct sorted digest
-/// across all four runs, three distinct start-to-finish orderings. The corpus
-/// here is small, so it does not reproduce the order difference itself; the
-/// point of the test is the set equality plus the documented edge.
+/// The kept SET must be identical across thread counts. Since one thread does
+/// the work, the ORDER is too: `tests/threads.rs` compares the bytes.
 #[test]
 fn the_kept_set_is_stable_across_thread_counts() {
     let dir = assert_fs::TempDir::new().unwrap();

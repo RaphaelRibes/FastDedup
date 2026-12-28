@@ -18,7 +18,7 @@ Read the paper on [bioRxiv](https://www.biorxiv.org/content/10.64898/2026.04.29.
 - **Supports Compressed Formats**: Transparently reads both uncompressed and GZIP compressed (`.gz`) FASTQ/FASTA files. Writes to both uncompressed and GZIP compressed formats.
 - **OOM-Safe Allocations**: All internal hash tables use `try_reserve` to detect out-of-memory conditions and return a clear error instead of panicking silently.
 - **Abundance Tracking** (`--abundance`): Counts occurrences of each unique sequence and annotates the output header with `;size=N`. The second pass can be accelerated with `--temp-dir` to avoid re-decompressing the input gzip.
-- **Multi-Threaded Mode** (`--threads` / `-j`): Parallel hashing and writing pipeline using a producer/consumer pattern with crossbeam channels, plus in-process gzip compression via gzippy (no subprocess dependency).
+- **Compression on Several Threads** (`--threads` / `-j`): One thread reads, compares and writes, the others compress the output. See [What `-j` does](#what--j-does).
 - **Pre-Counting** (`--pre-count`): Scans the input first to obtain the exact sequence count, giving the hash table a perfect capacity estimate — avoids resize-induced memory spikes and reduces peak RAM by up to 32%.
 - **Incremental Deduplication & Auto-Recovery**: By default, FDedup appends new sequences to an existing uncompressed output file. It safely pre-loads existing hashes to prevent duplicates. If an uncompressed output file is corrupted due to a previous crash, FDedup automatically truncates it to the last valid sequence and resumes safely.
 
@@ -64,7 +64,7 @@ fdedup [OPTIONS] --input <INPUT>
 - `-H, --hash <HASH>`: Manually specify hash size (64 or 128 bits).
 - `-c, --compression <LEVEL>`: GZIP compression level, 1–9 (default: 6).
 - `-P, --read-length <LENGTH>`: Expected read length in base pairs, used to tune I/O buffers (default: 150).
-- `-j, --threads <N>`: Number of threads for parallel processing (0 = auto-detect, default: 1).
+- `-j, --threads <N>`: Number of threads (0 = all cores, default: 1). Only the compression of the output uses more than one.
 - `--abundance`: Enable abundance tracking mode — annotate output headers with `;size=N`.
 - `--abundance-sep <SEP>`: Separator for abundance annotation (default: `;size=`).
 - `--pre-count`: Pre-count sequences for exact hash table sizing (reduces peak RAM).
@@ -157,76 +157,34 @@ pixi containerize
 apptainer run fdedup.sif fdedup --input <INPUT> [OPTIONS]
 ```
 
-## Why `-j 1..4` are all the same speed
+## What `-j` does
 
-With paired input and gzip output, `-j 1`, `-j 2` and `-j 4` all take about the
-same wall time, and `-j 8` is several times faster. It looks like a bug; it is
-the thread budget.
+One thread reads, compares and writes. The others only compress. So `-j` makes a
+gzipped output faster, and changes nothing for a plain one. `-j N` is a limit: a run
+never has more than N threads.
 
-Measured on 5 M pairs, median of 2 reps:
+Seconds for five million pairs from gzipped files, on a Ryzen 7 5800X3D with 8 cores
+and 16 threads (median of three runs, 28 December 2026):
 
-| arm | wall | CPU | busy cores | peak RSS |
-|---|---:|---:|---:|---:|
-| `--gz-level 6 -j 1` | 84.20 s | 84.03 s | 1.00 | 79.5 MB |
-| `--gz-level 6 -j 2` | 80.67 s | 87.10 s | 1.08 | 101.0 MB |
-| `--gz-level 6 -j 4` | 81.80 s | 92.62 s | 1.13 | 104.4 MB |
-| `--gz-level 6 -j 8` | **20.44 s** | 125.48 s | **6.14** | 3 776 MB |
-| uncompressed output, `-j 1` | 5.83 s | 5.77 s | 0.99 | 76.9 MB |
-| uncompressed output, `-j 4` | 5.71 s | 10.73 s | 1.88 | 100.9 MB |
-| uncompressed output, `-j 8` | 8.18 s | 31.21 s | 3.82 | 149.6 MB |
+| output | `-j 1` | `-j 2` | `-j 4` | `-j 8` | `-j 16` | size of the output | memory at `-j 16` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| plain | 4.94 | 4.92 | 4.93 | 4.93 | 4.93 | 3,038 MB | 76 MB |
+| gzip, `--gz-level 1` | 12.1 | 6.44 | 5.06 | 5.12 | 4.70 | 1,453 MB | 96 MB |
+| gzip, `--gz-level 6` (default) | 84.6 | 42.8 | 21.4 | 11.5 | 7.32 | 780 MB | 106 MB |
 
-Two things follow from that table.
+If time matters more than size, change the level before you add threads. On one thread
+`--gz-level 1` is 7.0 times faster than the default, for files 1.86 times as large.
 
-**The hashing is not the problem.** With uncompressed output the whole run is
-~6 s at any `-j`, so the 75 s gap between `-j 1` and `-j 8` is entirely in the
-compressed-output path.
+From `-j 2` on, the output is compressed in blocks of 256 KiB, side by side. Each block
+knows the 32 KiB before it, so the file is hardly larger: by 0.03 % over 102 real
+libraries, and by 0.09 % in the worst of them. It is one ordinary gzip file.
 
-**Parallel compression only switches on at `-j` around 6.** The busy-core count
-shows it directly: 1.00, 1.08 and 1.13 cores at `-j 1/2/4`, then 6.14 at `-j 8`.
-Compression is single-threaded for the first three. The cause is the thread
-budget in `parallel.rs`:
+## The reads are the same at every `-j`
 
-```rust
-// paired: two output writers, so the spare threads are split between them
-let gzip_threads = (num_workers.saturating_sub(2) / 2).max(1);  // j2->1, j4->1, j8->3
-```
-
-and the parallel compressor requires `num_threads > 1`. One spare thread per
-writer does not engage it, so `-j 2` and `-j 4` fall back to single-threaded
-flate2 — which is why they match `-j 1` rather than beating it. The single-end
-path uses a more generous budget (`num_workers - 2`, no halving) and engages
-parallel compression already at `-j 4`.
-
-**So `-j 8` (or higher) is what makes gzip output pay on paired input.** Below
-that, spending more threads buys nothing for compression; it only helps the
-hashing, which is already close to I/O-bound.
-
-**And `--gz-level 1` sidesteps the whole thing.** On the same corpus, level 1
-single-threaded runs in 12.9 s — faster than level 6 with parallel compression
-at `-j 8` (20.4 s) — for 1.87× more bytes and 25× less peak memory. When speed
-is what you want, change the level before adding threads.
-
-## Output order is not part of the contract
-
-The **kept set** of records is stable across `-j`: the same file in, the same
-records out, including *which* record of an exactly-duplicated group is kept —
-it is the first one in input order, at every thread count. The **order** in
-which records are written is not contractual (it is completion order), so a
-byte-for-byte diff between two runs of the same input can still differ.
-
-This was not true before 2026-10-26 and the measured failure is worth keeping:
-when the retained copy was decided by whichever worker reached the fingerprint
-table first, six runs at `-j 8` under CPU contention produced **six distinct
-header multisets** on the same input — the sequence multiset stayed identical,
-so only the record identity was unstable. A quiet box hid it completely (24/24
-runs agreed). The fix orders results by input ordinal before the dedup decision;
-`dedup_writes_the_first_occurrence_in_input_order` pins it.
-
-So a check that compares output byte-for-byte between two runs is comparing
-something the tool never promised. Compare **sorted** records instead — since
-the fix above, that comparison is stable. If you need a deterministic
-byte-for-byte output, sort the file once at the end; the tool will not do it for
-you, because serialising the emit order costs wall time.
+The kept reads stand in the order of the input, and of several copies the first one is
+kept. A plain output is the same file at every `-j`, byte for byte. A gzipped output
+holds the same reads. Its own bytes are the same from `-j 2` on. They differ from those
+of `-j 1`, which compresses in one piece.
 
 ## Recommendations
 

@@ -1,11 +1,51 @@
+use crate::gzip::{ParGzEncoder, Pool};
 use crate::hasher::{HashVerifier, SequenceHasher};
 use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use needletail::parse_fastx_file;
+use needletail::parser::{LineEnding, SequenceRecord};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::rc::Rc;
+
+/// An output has to be closed: dropping it would hide an error in its last bytes.
+pub trait Output: Write {
+    fn finish(self: Box<Self>) -> io::Result<()>;
+}
+
+impl Output for File {
+    fn finish(self: Box<Self>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Output for io::BufWriter<io::Stdout> {
+    fn finish(mut self: Box<Self>) -> io::Result<()> {
+        self.flush()
+    }
+}
+
+impl<W: Write> Output for GzEncoder<W> {
+    fn finish(mut self: Box<Self>) -> io::Result<()> {
+        // Not needed, but without it the files would differ from those of 1.4.0.
+        self.flush()?;
+        GzEncoder::finish(*self)?.flush()
+    }
+}
+
+/// Gzips `out`: in one piece on one thread, in blocks on more.
+fn gzip<W: Write + 'static>(out: W, level: u32, pool: &Rc<Pool>) -> io::Result<Box<dyn Output>> {
+    // Deflate emits units of about 32 KiB: a buffer saves a system call for each.
+    let out = io::BufWriter::with_capacity(1 << 20, out);
+    let level = Compression::new(level);
+    Ok(if pool.threads > 1 {
+        Box::new(ParGzEncoder::new(out, level, pool.clone())?)
+    } else {
+        Box::new(GzEncoder::new(out, level))
+    })
+}
 
 /// Supported output formats for sequences.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,20 +87,18 @@ pub enum StreamCompression {
 
 /// Open stdout as an output stream. The record format is chosen per
 /// record by the caller from `--out-format`; this only decides the bytes'
-/// compression. Gzip finishes on drop, exactly like the file path.
+/// compression.
 pub fn prepare_stream_writer(
     compression: StreamCompression,
     compression_level: u32,
-) -> Box<dyn Write> {
-    const STREAM_BUFFER: usize = 1 << 20; // 1 MiB, same as the file path
+    pool: &Rc<Pool>,
+) -> io::Result<Box<dyn Output>> {
     match compression {
-        StreamCompression::None => {
-            Box::new(io::BufWriter::with_capacity(STREAM_BUFFER, io::stdout()))
-        }
-        StreamCompression::Gz => Box::new(GzEncoder::new(
-            io::BufWriter::with_capacity(STREAM_BUFFER, io::stdout()),
-            Compression::new(compression_level),
-        )),
+        StreamCompression::None => Ok(Box::new(io::BufWriter::with_capacity(
+            1 << 20,
+            io::stdout(),
+        ))),
+        StreamCompression::Gz => gzip(io::stdout(), compression_level, pool),
     }
 }
 
@@ -77,7 +115,8 @@ pub fn prepare_writer(
     path: &Path,
     force: bool,
     compression_level: u32,
-) -> Result<(Box<dyn Write>, OutputFormat)> {
+    pool: &Rc<Pool>,
+) -> Result<(Box<dyn Output>, OutputFormat)> {
     // Create the parent directories a named output needs. Every other tool in
     // the suite does this (fastprep, fastcheck, fastmaps, fastsim), and
     // `-o results/run/o.fq` here failed with "Failed to create file" on a
@@ -110,14 +149,8 @@ pub fn prepare_writer(
         File::create(path).with_context(|| format!("Failed to create file: {:?}", path))?
     };
 
-    let writer: Box<dyn Write> = if is_gz {
-        // FD-7: deflate emits ~32 KiB units, so an unbuffered `File` here costs
-        // one write syscall (and a possible short-write memmove) per block.
-        // The plain branch is buffered by the caller; this branch was not.
-        Box::new(GzEncoder::new(
-            io::BufWriter::with_capacity(1 << 20, file),
-            Compression::new(compression_level),
-        ))
+    let writer: Box<dyn Output> = if is_gz {
+        gzip(file, compression_level, pool)?
     } else {
         Box::new(file)
     };
@@ -266,6 +299,35 @@ impl Write for ByteCounter {
     }
 }
 
+/// Writes a FASTQ read, byte for byte as needletail does. Most reads already stand
+/// in the input the way they are written: those are copied in one go, not in nine.
+#[inline]
+pub fn write_fastq_record<W: Write>(
+    writer: &mut io::BufWriter<W>,
+    record: &SequenceRecord,
+) -> io::Result<()> {
+    let (id, seq) = (record.id(), record.raw_seq());
+    let qual = record.qual().unwrap_or_default();
+    // Besides these three, a read has at least `@`, `+` and three line ends. If it has
+    // more, there is a `\r` somewhere, or something behind the `+`.
+    let as_written = record.all().len() == id.len() + seq.len() + qual.len() + 5;
+    // At the end of the buffer a read is cut where needletail cuts it: the gzip library
+    // writes other bytes when it gets the same text in other portions.
+    let fits = record.all().len() < writer.capacity() - writer.buffer().len();
+    let end: &[u8] = match record.line_ending() {
+        LineEnding::Unix if as_written && fits => {
+            writer.write_all(record.all())?;
+            return writer.write_all(b"\n");
+        }
+        LineEnding::Unix => b"\n",
+        LineEnding::Windows => b"\r\n",
+    };
+    for part in [&b"@"[..], id, end, seq, end, b"+", end, qual, end] {
+        writer.write_all(part)?;
+    }
+    Ok(())
+}
+
 /// Writes a single FASTA record using raw bytes.
 #[inline]
 pub fn write_fasta_record(writer: &mut impl Write, id: &[u8], seq: &[u8]) -> Result<()> {
@@ -359,6 +421,49 @@ pub fn write_fastq_record_with_abundance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use needletail::parse_fastx_reader;
+
+    /// Keeps the portions it is given.
+    #[derive(Default)]
+    struct Portions(Vec<Vec<u8>>);
+
+    impl Write for Portions {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_fastq_read_is_written_as_needletail_does() {
+        for text in [
+            "@a b\nACGT\n+\nFFFF\n@c\n\n+\n\n",
+            "@a b\nACGT\n+\nFFFF\n@c\nAC\n+\nFF",
+            "@a b\nACGT\n+a b\nFFFF\n@c\nAC\n+c\nFF\n",
+            "@a b\r\nACGT\r\n+\r\nFFFF\r\n@c\r\nAC\r\n+\r\nFF",
+            // The first read decides about the line ends of all.
+            "@a b\r\nACGT\r\n+\r\nFFFF\r\n@c\nAC\n+\nFF\n",
+            "@a b\nACGT\n+\nFFFF\n@c\r\nAC\r\n+\r\nFF\r\n",
+            "@a b\nACGT\n+\nFFFF\n@c\nAC\n+\nFF\r\n",
+        ] {
+            for buffer in 1..40 {
+                let [mut ours, mut theirs] =
+                    [(); 2].map(|_| io::BufWriter::with_capacity(buffer, Portions::default()));
+                let mut reader = parse_fastx_reader(text.as_bytes()).unwrap();
+                while let Some(record) = reader.next() {
+                    let record = record.unwrap();
+                    write_fastq_record(&mut ours, &record).unwrap();
+                    record.write(&mut theirs, None).unwrap();
+                }
+                let [ours, theirs] = [ours, theirs].map(|w| w.into_inner().ok().unwrap().0);
+                assert_eq!(ours, theirs, "{text:?} with a buffer of {buffer}");
+            }
+        }
+    }
 
     // --- OutputFormat ---
 

@@ -116,7 +116,7 @@ pub fn count_sequences(path: &str) -> Result<usize> {
 
 /// The refusal for a paired-end read-count mismatch, naming the records consumed.
 ///
-/// Both engines return this exact error. It carries the counts because
+/// Every paired mode returns this exact error. It carries the counts because
 /// `reads_in` must describe every record READ, not `pairs * 2`: a 3-record R1
 /// against a 2-record R2 consumed five records, and the serial engine used to
 /// consume that fifth one during the failing loop iteration, see EOF on the

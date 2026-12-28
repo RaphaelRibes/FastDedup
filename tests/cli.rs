@@ -2354,10 +2354,10 @@ fn test_crlf_serial_et_parallele_identique() {
 
 /// FD-2 : le chemin flux compresse en parallèle et reste lisible.
 ///
-/// `-o - --out-compression gz -j 4` passait par un unique fil flate2 ; gzippy
-/// n'a besoin d'aucun `seek`, donc le détour était gratuit. Ce test vérifie les
-/// deux propriétés qui comptent : le flux se décompresse, et il donne exactement
-/// les mêmes octets que la sortie fichier à un thread.
+/// La compression n'a besoin d'aucun `seek` : un flux est compressé sur autant de
+/// fils qu'un fichier. Ce test vérifie les deux propriétés qui comptent : le flux
+/// se décompresse, et il donne exactement les mêmes octets que la sortie fichier à
+/// un thread.
 #[test]
 fn test_flux_gz_parallele_decompresse_identique() {
     use flate2::read::GzDecoder;

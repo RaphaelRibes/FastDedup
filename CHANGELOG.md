@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### 🐛 Fixes
+
+- **More threads no longer make it slower.** A million pairs from plain files to plain
+  files took 4.64 s at `-j 16`, against 0.50 s at `-j 1`. Now it is 0.46 s and
+  0.45 s. One thread reads, compares and writes at every `-j`, and the others only
+  compress.
+- **A gzipped output uses all the threads**, also at `-j 2` and `-j 3` and at every
+  `--gz-level`. Below level 6 it used only one. With `-j 2` or more it is now 1.5 to
+  5.5 times faster on the same million pairs.
+- **It no longer keeps the whole gzipped output in memory**: 49 MB instead of 720 MB
+  for a million pairs at `-j 16`.
+- **A plain output is 9 to 10 % faster on one thread too.** A read that is written the
+  way it stands in the input is now copied in one go, not put together from nine pieces.
+- **A full disk is always an error.** With `-o - --out-compression gz` and `-j 4` or
+  more, a disk that filled up during the last megabyte went unnoticed: the output was
+  cut short, and the run reported success.
+
+### ⚠️ Behaviour changes
+
+- `-j N` is now the most threads a run has. It used to start up to 2N - 1.
+- A gzipped output from `-j 2` or more has other bytes than before, with the same
+  reads inside. At `-j 1` nothing changes.
+- `gzippy` is no longer needed to build it.
+
 ## v1.4.0 — 2026-10-26
 
 ### ✨ New Features
