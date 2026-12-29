@@ -18,6 +18,10 @@
 - **A full disk is always an error.** With `-o - --out-compression gz` and `-j 4` or
   more, a disk that filled up during the last megabyte went unnoticed: the output was
   cut short, and the run reported success.
+- **Pairs whose two reads are the same keep apart.** Only 32 of the 64 bits of their
+  fingerprint told them from each other, so of 400,000 different ones about 19 were
+  removed. Real libraries hold very few such pairs: in the worst of 121 public ones, a
+  run over a billion pairs would lose about one.
 
 ### ⚠️ Behaviour changes
 

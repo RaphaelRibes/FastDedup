@@ -82,6 +82,10 @@ pub trait SequenceHasher: Hash + Eq + Copy + Send + Sync {
     fn hash_sequence(seq: &[u8]) -> Self;
     /// Hashes a pair of sequences (e.g., paired-end reads).
     /// Order matters: hash_pair(a, b) != hash_pair(b, a).
+    ///
+    /// One hash is rotated by an odd number of bits. With half the width, a pair
+    /// whose two reads have the same letters would get two equal halves, and only
+    /// half of the bits would tell such pairs apart.
     fn hash_pair(seq1: &[u8], seq2: &[u8]) -> Self;
 }
 
@@ -95,7 +99,7 @@ impl SequenceHasher for u64 {
     fn hash_pair(seq1: &[u8], seq2: &[u8]) -> Self {
         let h1 = xxh3_64(seq1);
         let h2 = xxh3_64(seq2);
-        h1 ^ h2.rotate_left(32)
+        h1 ^ h2.rotate_left(31)
     }
 }
 
@@ -109,7 +113,7 @@ impl SequenceHasher for u128 {
     fn hash_pair(seq1: &[u8], seq2: &[u8]) -> Self {
         let h1 = xxh3_128(seq1);
         let h2 = xxh3_128(seq2);
-        h1 ^ h2.rotate_left(64)
+        h1 ^ h2.rotate_left(63)
     }
 }
 
@@ -158,13 +162,13 @@ mod tests {
     }
 
     #[test]
-    fn test_hash_pair_identical_mates_still_valid() {
+    fn test_hash_pair_identical_mates_use_all_bits() {
         let seq = b"ATCGATCG";
-        // With the seeded approach, identical mates should still produce a meaningful hash
+        // Two equal halves would mean that only half of the bits tell such pairs apart.
         let h = u64::hash_pair(seq, seq);
-        assert_ne!(h, 0);
-        let h128 = u128::hash_pair(seq, seq);
-        assert_ne!(h128, 0);
+        assert_ne!(h >> 32, h & u64::from(u32::MAX));
+        let h = u128::hash_pair(seq, seq);
+        assert_ne!(h >> 64, h & u128::from(u64::MAX));
     }
 
     #[test]
