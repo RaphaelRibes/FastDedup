@@ -1,161 +1,60 @@
-![Version](https://img.shields.io/badge/Version-1.4.0-blue)
 [![Crates.io](https://img.shields.io/crates/v/fastdedup?color=orange&label=cargo)](https://crates.io/crates/fastdedup)
-[![Conda Receipt](https://img.shields.io/badge/install%20with-bioconda-brightgreen)](https://anaconda.org/bioconda/fdedup)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.19630793.svg)](https://doi.org/10.5281/zenodo.19630793)
+[![Bioconda](https://img.shields.io/conda/vn/bioconda/fdedup?label=bioconda&color=brightgreen)](https://anaconda.org/bioconda/fdedup)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.19113937.svg)](https://doi.org/10.5281/zenodo.19113937)
 
 # FastDedup
 
-FastDedup (FDedup) is a fast and memory-efficient FASTX PCR deduplication tool written in Rust.
-It utilizes [needletail](https://github.com/onecodex/needletail) for high-performance sequence parsing, [xxh3](https://github.com/DoumanAsh/xxhash-rust) for rapid hashing, and [rustc-hash](https://github.com/rust-lang/rustc-hash) for a low-overhead memory cache.
+> **Work in progress.** Version 1.4.0 works and is tested, but it has not been released and its options can still change. Bioconda and crates.io still have version 1.2.2.
 
-![benchmark](imgs/PE.svg)
+Removes PCR duplicates from FASTQ and FASTA files, for single reads and for pairs. Two reads are copies when all their letters are the same, and two pairs when that is so for both reads. The first copy is kept, and the reads stay in their order.
 
-Read the paper on [bioRxiv](https://www.biorxiv.org/content/10.64898/2026.04.29.721745v1).
+It keeps a fingerprint of each read in memory, not the read itself, so it is fast and needs little memory. The method and the comparison with other tools are in the [paper](https://www.biorxiv.org/content/10.64898/2026.04.29.721745v1).
 
-## Features
+![Time and memory of six tools for up to 300 million pairs](imgs/PE.svg)
 
-- **Fast & Memory Efficient**: Uses zero-allocation sequence parsing and a non-cryptographic high-speed hashing cache, which automatically scales based on the estimated input file size.
-- **Supports Compressed Formats**: Transparently reads both uncompressed and GZIP compressed (`.gz`) FASTQ/FASTA files. Writes to both uncompressed and GZIP compressed formats.
-- **OOM-Safe Allocations**: All internal hash tables use `try_reserve` to detect out-of-memory conditions and return a clear error instead of panicking silently.
-- **Abundance Tracking** (`--abundance`): Counts occurrences of each unique sequence and annotates the output header with `;size=N`. The second pass can be accelerated with `--temp-dir` to avoid re-decompressing the input gzip.
-- **Compression on Several Threads** (`--threads` / `-j`): One thread reads, compares and writes, the others compress the output. See [What `-j` does](#what--j-does).
-- **Pre-Counting** (`--pre-count`): Scans the input first to obtain the exact sequence count, giving the hash table a perfect capacity estimate — avoids resize-induced memory spikes.
-- **Incremental Deduplication & Auto-Recovery**: By default, FDedup appends new sequences to an existing uncompressed output file. It safely pre-loads existing hashes to prevent duplicates. If an uncompressed output file is corrupted due to a previous crash, FDedup automatically truncates it to the last valid sequence and resumes safely.
+*Pairs from plain files to plain files, from the paper, measured with version 1.0.0. `h64` and `h128` are the two sizes of the fingerprint. Memory is in MB.*
 
-## Installation
+Part of [FastSuite](https://github.com/RaphaelRibes/FastSuite).
 
-### From pre-compiled binaries or container images
-You can download the latest pre-compiled binaries from the [releases page](https://github.com/RaphaelRibes/FastDedup/releases)
+## Install
 
-### From bioconda
-The recommended way to install FastDedup is with pixi through bioconda:
+Bioconda and crates.io have version 1.2.2. Its command is `fdedup`, and its options are in the [README of that version](https://github.com/RaphaelRibes/FastDedup/blob/v1.2.2/README.md).
 
 ```bash
-pixi add bioconda::fdedup
-```
-
-### From Cargo
-You can install FastDedup directly from Cargo:
-
-```bash
+pixi global install -c conda-forge -c bioconda fdedup      # or the same with conda install
 cargo install fastdedup
 ```
 
-> **Version note (2026-10-26):** the published channels — crates.io
-> (`fastdedup` 1.2.2) and bioconda (`fdedup` 1.2.2) — are behind
-> this branch, which is 1.4.0. `cargo install fastdedup` and
-> `pixi add bioconda::fdedup` therefore give you **1.2.2**; the 1.4.0 sources
-> here build with `cargo build --release`. The next release publishes 1.4.0.
-
-## CLI Usage
+The version described here has to be built from source. You need [pixi](https://pixi.sh), which brings the right compiler:
 
 ```bash
-fdedup [OPTIONS] --input <INPUT>
+pixi run build        # the program is target/release/fastdedup
 ```
 
-- `-1, --input <INPUT>`: Path to the input FASTA/FASTQ/GZ file (R1 or Single-End).
-- `-2, --input-r2 <INPUT_R2>`: Path to the input R2 file (Optional, enables Paired-End mode).
-- `-o, --output <OUTPUT>`: Path to the output file (R1 or Single-End). Required unless `--dry-run` is set.
-- `-p, --output-r2 <OUTPUT_R2>`: Path to the output R2 file (Required if `-2` is provided).
-- `-f, --force`: Overwrite the output file if it exists (instead of pre-loading hashes and appending).
-- `-v, --verbose`: Print processing stats, such as execution time, number of sequences, and duplication rates.
-- `-s, --dry-run`: Calculate duplication rate without creating an output file.
-- `-t, --threshold <THRESHOLD>`: Threshold for automatic hash size selection$^1$ (default: 0.001).
-- `-H, --hash <HASH>`: Manually specify hash size (64 or 128 bits).
-- `-c, --compression <LEVEL>`: GZIP compression level, 1–9 (default: 6).
-- `-P, --read-length <LENGTH>`: Expected read length in base pairs, used to tune I/O buffers (default: 150).
-- `-j, --threads <N>`: Number of threads (0 = all cores, default: 1). Only the compression of the output uses more than one.
-- `--abundance`: Enable abundance tracking mode — annotate output headers with `;size=N`.
-- `--abundance-sep <SEP>`: Separator for abundance annotation (default: `;size=`).
-- `--pre-count`: Pre-count sequences for exact hash table sizing (reduces peak RAM).
-- `--temp-dir <DIR>`: Directory for temp file in abundance mode (avoids re-reading gzip).
-- `--json <PATH>`: Write a machine-readable FastSuite report (report schema v1); `--dry-run` included, the report always carries the duplication statistics.
-- `-q, --quiet`: Suppress the end-of-run summary line.
-- `-` in place of `-1/--input`, `-2/--input-r2`, `-o/--output`, `-p/--output-r2`: read from stdin / write to stdout (D-4, standard streams).
-- `--out-format <fastq|fasta>`: record format when writing to a stream. Named paths keep inferring it from the extension. Default: `fastq`.
-- `--out-compression <none|gz>`: compression when writing to a stream. Named paths keep inferring it from the extension. Default: `none`.
-
-1: The probability $p$ of having at least one collision is calculated as $p= \frac{x^2}{2 \cdot 2^{64}}$ where $x$ is the estimated number of hashes.
-If the probability is higher than the specified threshold, FDedup will automatically switch to 128-bit hashing to nullify the risk of collisions.
-
-### Streaming (zero intermediate files)
+## Use
 
 ```bash
-zcat in.fastq.gz | fastdedup -1 - -o - | gzip > deduped.fastq.gz
+# pairs, with four threads for the compression
+fastdedup -1 R1.fastq.gz -2 R2.fastq.gz -o kept_R1.fastq.gz -p kept_R2.fastq.gz -j 4
+
+# how many copies are there? Nothing is written
+fastdedup -1 R1.fastq.gz -2 R2.fastq.gz --dry-run
+
+# in a pipe
+zcat reads.fastq.gz | fastdedup -1 - -o - | gzip > kept.fastq.gz
+
+# keep one of each, and write how many there were into its name
+fastdedup -1 reads.fastq.gz -o kept.fasta --abundance
 ```
 
-`fastdedup` is the only tool with both input and output streaming today;
-`fprep` is file-only (docs/CLI-SPEC.md §4 item 7), so chaining it onto the
-pipe does not run yet.
+The endings of the names decide what is written: FASTQ or FASTA, plain or `.gz`. For a pipe, choose with `--out-format` and `--out-compression`. `--json FILE` writes a report for programs, and `fastdedup --help` lists every option.
 
-- Input compression is detected from **magic bytes**, not the extension, so a stream and a mislabelled file behave identically.
-- Output format and compression are explicit (`--out-format`, `--out-compression`): a stream has no name to infer from, and the pipe's bytes must not silently depend on the producer's format.
-- Streams are written fresh: no preload, no resume, no truncation. Resume is a file-only feature.
-- With `-o -` (or `--json -`) the summary line goes to **stderr**, so stdout carries data only.
-- Refusals (exit 1, reason on stderr): both inputs as `-`; both outputs as `-`; `--json -` together with `-o -`; `--pre-count` with stdin; `--abundance` with stdin but no `--temp-dir`.
+## Good to know
 
-### Run it from Cargo
-
-You can run it directly from Cargo:
-
-```bash
-cargo run --release -- --input <INPUT> [OPTIONS]
-```
-
-### Run with Pixi
-
-You can also rely on Pixi to run:
-
-```bash
-pixi run cargo build --release
-pixi run fdedup --input <INPUT> [OPTIONS]
-```
-
-### Run with Singularity / Apptainer
-
-You can download the [latest release](https://github.com/RaphaelRibes/FastDedup/releases/tag/v1.0.0) and run the containerized version of FDedup:
-
-Using Apptainer:
-```bash
-apptainer run fdedup.sif fdedup --input <INPUT> [OPTIONS]
-```
-
-Using Singularity:
-```bash
-singularity run fdedup.sif fdedup --input <INPUT> [OPTIONS]
-```
-
-> Note: `--force` is very slow when used in a Singularity container. We recommend just deleting the output file before running the container if you want to start from scratch.
-
-### Run directly with the binary
-
-After downloading the latest release, you can run the binary directly:
-
-```bash
-./fdedup --input <INPUT> [OPTIONS]
-```
-
-## Build it yourself
-### Requirements
-If you want to build it from source, you need to have the following dependencies installed:
-- [Rust](https://rustup.rs/) (>= 1.85)
-- [Pixi](https://pixi.sh) and [pixitainer](https://github.com/RaphaelRibes/pixitainer) to build the container
-
-### Build and run with Cargo
-You can build and run FastDedup directly with Cargo:
-
-```bash
-cargo build --release
-cargo run --release -- --input <INPUT> [OPTIONS]
-```
-
-### Build and run with pixitainer
-You can also build and run FastDedup with pixitainer:
-
-```bash
-pixi containerize
-apptainer run fdedup.sif fdedup --input <INPUT> [OPTIONS]
-```
+- **One reading error makes two copies different**, and then both stay. Tools that place the reads on a genome first find more copies.
+- **A plain output that already exists is continued, not replaced.** Its reads count as seen, a last read that was cut off is removed, and only new reads are added. So a run that was stopped can go on. `--force` starts again. A gzipped output cannot be continued.
+- **Fingerprints have 64 bits**, until the chance that two different reads share one is above the limit of `--threshold`. Then they have 128. Choose yourself with `--hash`.
+- **When memory is short**, `--pre-count` reads the input once more and reserves exactly what is needed.
 
 ## What `-j` does
 
@@ -179,37 +78,21 @@ From `-j 2` on, the output is compressed in blocks of 256 KiB, side by side. Eac
 knows the 32 KiB before it, so the file is hardly larger: by 0.03 % over 102 real
 libraries, and by 0.09 % in the worst of them. It is one ordinary gzip file.
 
-## The reads are the same at every `-j`
+The reads are the same at every `-j`. A plain output is the same file, byte for byte. A
+gzipped output has the same bytes from `-j 2` on, and other bytes at `-j 1`, which
+compresses in one piece.
 
-The kept reads stand in the order of the input, and of several copies the first one is
-kept. A plain output is the same file at every `-j`, byte for byte. A gzipped output
-holds the same reads. Its own bytes are the same from `-j 2` on. They differ from those
-of `-j 1`, which compresses in one piece.
+## Coming from 1.2.2
 
-## Recommendations
+- The command is now `fastdedup`. The options keep their old names too.
+- `-o` is required. Without it, 1.2.2 wrote `output_R1.fastq.gz`.
+- Everything that is new is in the [CHANGELOG](CHANGELOG.md).
 
-If you are using FDedup in a pre-processing step, we recommend you to not export your file to a `.gz` format.
-Incremental/resumable deduplication, only works with uncompressed output files.
-If you output to a compressed format, FDedup requires `--force` to restart from scratch on any subsequent run.
+## Tests
 
-A run that finds an existing output resumes it and says so on stderr
-(`fastdedup: resuming: the output already held N record(s); ...`), with the
-`reads_preloaded` / `reads_already_present` / `reads_new` metrics in `--json`
-accounting for what came from the output and what this run wrote. `--force`
-starts from scratch.
-
-Writing to stdout (`-o -`, `-p -`) never mixes the summary into the data: the
-summary moves to stderr whenever any output stream or `--json` is on stdout, and
-`--json -` together with any `-` output is refused.
-However, if you output to an uncompressed format, FDedup will automatically detect any crash-induced corruption, safely truncate the file to the last valid sequence, and seamlessly resume deduplication.
-
-## To-Do List
-
-- [x] Support for **Paired-End read deduplication**.
-- [x] Add **Multithreading** to parallelize sequence hashing and processing.
-- [x] Support tracking sequence **abundances** (counts) instead of naive discarding.
-- [x] Add a possibility for exporting sequences as **FASTA**.
-- [x] Improve error handling.
+```bash
+pixi run test
+```
 
 ## Citation
 
@@ -217,15 +100,13 @@ If you use FastDedup in your work, please cite:
 
 > Ribes R., Mandier C., Baniel A. FastDedup: a fast and memory-efficient tool for read deduplication. *bioRxiv* 2026.04.29.721745 (2026). doi:[10.64898/2026.04.29.721745](https://www.biorxiv.org/content/10.64898/2026.04.29.721745v1)
 
-Additionally, the specific software version can be cited via Zenodo:
+To cite the exact version of the program, take its DOI from [Zenodo](https://doi.org/10.5281/zenodo.19113937).
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.19630793.svg)](https://doi.org/10.5281/zenodo.19630793)
+## Licence
 
-## License
+MIT, see [LICENSE](LICENSE).
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
-
-## Author
+## Authors
 
 [Raphaël Ribes](https://www.raphaelrib.es) - ISDM, Univ Montpellier, CIRAD, INSERM, Montpellier, France (coding and design)
 
@@ -233,7 +114,7 @@ This project is licensed under the MIT License. See the [LICENSE](LICENSE) file 
 
 [Alice Baniel](mailto:alice.baniel@umontpellier.fr) - ISEM, Univ Montpellier, CNRS, IRD, Montpellier, France (funding)
 
-# Acknowledgements
+## Acknowledgements
 
 Computations were performed on the ISDM-MESO HPC platform, funded in the framework of State-region planning contracts (Contrat de plan État-région – CPER) by the French Government, the Occitanie/Pyrénées-Méditerranée Region, Montpellier Méditerranée Métropole, and the University of Montpellier.
 
