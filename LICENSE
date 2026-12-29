@@ -17,7 +17,7 @@ etiquette and not as a licence condition, that anyone who uses this software
 in published research cite it as described in the repository's README and in
 the tool-specific CITATION.cff files.
 
-fastdedup and fastprep are part of the Mandrillus Project; fastdedup is
+fastdedup and fprep are part of the Mandrillus Project; fastdedup is
 published as: Ribes R., Mandier C., Baniel A. "FastDedup: a fast and
 memory-efficient tool for read deduplication." bioRxiv 2026.04.29.721745
 (2026). https://doi.org/10.64898/2026.04.29.721745

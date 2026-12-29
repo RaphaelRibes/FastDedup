@@ -118,7 +118,7 @@ pub fn prepare_writer(
     pool: &Rc<Pool>,
 ) -> Result<(Box<dyn Output>, OutputFormat)> {
     // Create the parent directories a named output needs. Every other tool in
-    // the suite does this (fastprep, fastcheck, fastmaps, fastsim), and
+    // the suite does this (fprep, fastcheck, fastmaps, fastsim), and
     // `-o results/run/o.fq` here failed with "Failed to create file" on a
     // directory the caller had not made by hand: same flag, same meaning, one
     // tool refusing. A stream never reaches this function.
